@@ -1,102 +1,129 @@
 from __future__ import annotations
 
+import asyncio
 import datetime
-from collections.abc import MutableMapping
+from dataclasses import dataclass, field
 from typing import Any
 
-from sqlalchemy import Column, DateTime, Float, ForeignKey, Integer, String, create_engine
-from sqlalchemy.orm import declarative_base, relationship, sessionmaker
-
-Base = declarative_base()
+from bleak import BleakClient, BleakScanner
 
 
-class Player(Base):
-    __tablename__ = "players"
+@dataclass
+class MotionControllerBridge:
+    """Kapselt GamepadMotionHelpers- und JoyShockMapper-Zustände für BLE- und Emulator-Ziele."""
 
-    id = Column(Integer, primary_key=True)
-    username = Column(String(50), unique=True, nullable=False)
-    level = Column(Integer, default=1)
-    xp = Column(Float, default=0.0)
+    mapper_profile: str = "joyshock_default"
+    gyro_sensitivity: float = 1.0
+    deadzone: float = 0.08
+    last_motion: dict[str, Any] = field(default_factory=dict)
 
-    plastic_resources = relationship("PlasticResource", back_populates="player", cascade="all, delete-orphan")
-    math_discoveries = relationship("MathDiscovery", back_populates="player", cascade="all, delete-orphan")
+    def normalize_motion_sample(
+        self,
+        device_address: str,
+        gx: float = 0.0,
+        gy: float = 0.0,
+        gz: float = 0.0,
+        ax: float = 0.0,
+        ay: float = 0.0,
+        az: float = 1.0,
+        buttons: list[str] | None = None,
+    ) -> dict[str, Any]:
+        # Deadzone-Filterung für ruhige Gyro-/Stick-Werte
+        rx = 0.0 if abs(gx) < self.deadzone else round(gx * self.gyro_sensitivity, 4)
+        ry = 0.0 if abs(gy) < self.deadzone else round(gy * self.gyro_sensitivity, 4)
+        rz = 0.0 if abs(gz) < self.deadzone else round(gz * self.gyro_sensitivity, 4)
+
+        sample = {
+            "source": "ble+GamepadMotionHelpers+JoyShockMapper",
+            "profile": self.mapper_profile,
+            "device": device_address,
+            "gyro": {"x": rx, "y": ry, "z": rz},
+            "accel": {"x": round(ax, 4), "y": round(ay, 4), "z": round(az, 4)},
+            "buttons": list(buttons or []),
+            "utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+        }
+        self.last_motion = sample
+        return sample
 
 
-class PlasticResource(Base):
-    __tablename__ = "plastic_resources"
+@dataclass
+class MetaKernelBleIgvmHub:
+    """Verbindet BLEManager, Motion/JoyShockMapper, buildigvm und DOM/JSONPath am MetaKernel."""
 
-    id = Column(Integer, primary_key=True)
-    type = Column(String(50), nullable=False)  # PET, HDPE, LDPE
-    weight_grams = Column(Float, nullable=False)
-    collected_at = Column(DateTime, default=datetime.datetime.utcnow)
-    player_id = Column(Integer, ForeignKey("players.id"), nullable=False)
+    scanner: BleakScanner = field(default_factory=BleakScanner)
+    connected_devices: dict[str, BleakClient] = field(default_factory=dict)
+    motion_bridge: MotionControllerBridge = field(default_factory=MotionControllerBridge)
+    igvm_bridge: Any | None = None  # BuildIgvmBridge aus buildigvm_cffi.py
+    dom_registry: Any | None = None  # AstDomRegistry, falls vorhanden
+    event_log: list[dict[str, Any]] = field(default_factory=list)
 
-    player = relationship("Player", back_populates="plastic_resources")
+    def _record_event(self, kind: str, payload: dict[str, Any]) -> dict[str, Any]:
+        entry = {
+            "kind": kind,
+            "utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+            "payload": payload,
+        }
+        self.event_log.append(entry)
+        return entry
 
+    async def scan_devices(self, timeout: float = 4.0) -> list[dict[str, Any]]:
+        devices = await BleakScanner.discover(timeout=timeout)
+        found = [
+            {
+                "name": getattr(d, "name", None) or "UnknownBLE",
+                "address": getattr(d, "address", ""),
+                "rssi": getattr(d, "rssi", None),
+            }
+            for d in devices
+        ]
+        self._record_event("ble_scan", {"count": len(found), "devices": found})
+        return found
 
-class MathDiscovery(Base):
-    __tablename__ = "math_discoveries"
+    async def connect_device(self, address: str) -> dict[str, Any]:
+        client = BleakClient(address)
+        try:
+            await client.connect()
+            self.connected_devices[address] = client
+            info = {"address": address, "connected": True}
+        except Exception as exc:
+            info = {"address": address, "connected": False, "error": str(exc)}
+        return self._record_event("ble_connect", info)
 
-    id = Column(Integer, primary_key=True)
-    manifold_type = Column(String(100), nullable=False)  # Riemannian, Pseudo-Riemannian
-    curvature_metric = Column(Float, nullable=False)
-    coordinates = Column(String(100), nullable=False)
-    discovered_at = Column(DateTime, default=datetime.datetime.utcnow)
-    player_id = Column(Integer, ForeignKey("players.id"), nullable=False)
+    async def disconnect_device(self, address: str) -> dict[str, Any]:
+        client = self.connected_devices.pop(address, None)
+        if client is not None:
+            try:
+                await client.disconnect()
+            except Exception:
+                pass
+        return self._record_event("ble_disconnect", {"address": address, "connected": False})
 
-    player = relationship("Player", back_populates="math_discoveries")
+    def push_motion_frame(self, address: str, motion_data: dict[str, Any]) -> dict[str, Any]:
+        sample = self.motion_bridge.normalize_motion_sample(
+            device_address=address,
+            gx=float(motion_data.get("gx", 0.0)),
+            gy=float(motion_data.get("gy", 0.0)),
+            gz=float(motion_data.get("gz", 0.0)),
+            ax=float(motion_data.get("ax", 0.0)),
+            ay=float(motion_data.get("ay", 0.0)),
+            az=float(motion_data.get("az", 1.0)),
+            buttons=list(motion_data.get("buttons") or []),
+        )
+        return self._record_event("motion_sample", sample)
 
+    def trigger_igvm_build(self, regions: list[dict[str, Any]], out_path: str = "./guest_bundle.igvm") -> dict[str, Any]:
+        if self.igvm_bridge is None:
+            raise RuntimeError("Kein buildigvm-Bridge-Objekt (BuildIgvmBridge) an MetaKernelBleIgvmHub gebunden.")
+        build_res = self.igvm_bridge.build_image(regions=regions, out_path=out_path)
+        return self._record_event("igvm_build", build_res)
 
-class NodeGraphNode(MutableMapping):
-    """Dynamisches Dunder-Overlay für JSONPath-Traversierung und ORM-Mappings."""
+    def dom_snapshot(self) -> dict[str, Any]:
+        return {
+            "connected_ble": list(self.connected_devices.keys()),
+            "last_motion": self.motion_bridge.last_motion,
+            "events_count": len(self.event_log),
+            "recent_events": self.event_log[-10:],
+        }
 
-    def __init__(self, node_id: str, data: dict[str, Any] | None = None) -> None:
-        self.id = node_id
-        self._data: dict[str, Any] = dict(data) if data is not None else {}
-
-    def __getitem__(self, key: str) -> Any:
-        if str(key).startswith("$"):
-            return self._resolve_path(str(key))
-        return self._data[key]
-
-    def __setitem__(self, key: str, value: Any) -> None:
-        if str(key).startswith("$"):
-            self._mutate_path(str(key), value)
-        else:
-            self._data[key] = value
-
-    def __delitem__(self, key: str) -> None:
-        del self._data[key]
-
-    def __iter__(self):
-        return iter(self._data)
-
-    def __len__(self) -> int:
-        return len(self._data)
-
-    def _resolve_path(self, path: str) -> Any:
-        if path == "$":
-            return self._data
-        clean_path = path[2:] if path.startswith("$.") else path[1:]
-        current: Any = self._data
-        for part in clean_path.split("."):
-            if not part:
-                continue
-            if "[" in part and part.endswith("]"):
-                key, idx_str = part[:-1].split("[", 1)
-                container = current.get(key, []) if isinstance(current, dict) else getattr(current, key, [])
-                current = container[int(idx_str)]
-            else:
-                current = current[part] if isinstance(current, dict) else getattr(current, part)
-        return current
-
-    def _mutate_path(self, path: str, value: Any) -> None:
-        clean_path = path[2:] if path.startswith("$.") else path[1:]
-        parts = clean_path.split(".")
-        curr: dict[str, Any] = self._data
-        for part in parts[:-1]:
-            nxt = curr.setdefault(part, {})
-            if not isinstance(nxt, dict):
-                raise TypeError(f"Pfadsegment '{part}' ist kein Dict.")
-            curr = nxt
-        curr[parts[-1]] = value
+    def query_dom(self, path_expr: str = "$", default: Any = None) -> Any:
+        return JsonPathDunder(self.dom_snapshot())(path_expr, default=default)
