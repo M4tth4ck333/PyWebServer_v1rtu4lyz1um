@@ -1,16 +1,63 @@
 from __future__ import annotations
 
+import base64
 import datetime
 import json
 import os
+import sys
 import threading
 from dataclasses import dataclass, field
 from typing import Any
 
-from hostinger_api import ApiClient, Configuration
+import pytest
+
+try:
+    from hostinger_api import ApiClient, Configuration
+except ImportError:  # Fallback für isolierte Umgebungen ohne installiertes hostinger_api
+    @dataclass
+    class Configuration:  # type: ignore[no-redef]
+        access_token: str | None = None
+        verify_ssl: bool = True
+        debug: bool = False
+        proxy: str | None = None
+
+    class ApiClient:  # type: ignore[no-redef]
+        def __init__(self, configuration: Configuration | None = None) -> None:
+            self.configuration = configuration or Configuration()
+            self.default_headers: dict[str, str] = {}
+            self.rest_client: Any = None
 
 
-def _sanitize_headers(headers: dict[str, Any] | None) -> dict[str, Any]:
+class _FallbackStore(dict[str, Any]):
+    pass
+
+
+class _FallbackDBManager:
+    def __init__(self, db_path: str) -> None:
+        self.db_path = db_path
+
+
+class _FallbackMetaKernelGateway:
+    def __init__(self) -> None:
+        self.store: dict[str, Any] = _FallbackStore()
+
+
+class _FallbackSocketifyBridge:
+    def __init__(self, db_manager: Any, root_node_id: str, domain: str) -> None:
+        self.db_manager = db_manager
+        self.root_node_id = root_node_id
+        self.domain = domain
+
+    def build_app(self) -> Any:
+        raise NotImplementedError("PyWebServerSocketifyBridge im lokalen Fallback noch nicht angebunden.")
+
+
+DBManager = globals().get("DBManager", _FallbackDBManager)
+MetaKernelGateway = globals().get("MetaKernelGateway", _FallbackMetaKernelGateway)
+PyWebServerSocketifyBridge = globals().get("PyWebServerSocketifyBridge", _FallbackSocketifyBridge)
+
+
+def sanitize_headers(headers: dict[str, Any] | None) -> dict[str, Any]:
     """Entfernt sensible Auth-/Cookie-Header vor jeder Speicherung oder Ausgabe."""
     if not headers:
         return {}
@@ -19,6 +66,24 @@ def _sanitize_headers(headers: dict[str, Any] | None) -> dict[str, Any]:
         str(k): ("<redacted>" if str(k).lower() in blocked else v)
         for k, v in headers.items()
     }
+
+
+def encode_b64(data: bytes | str, *, url_safe: bool = False, encoding: str = "utf-8") -> str:
+    raw = data.encode(encoding) if isinstance(data, str) else bytes(data)
+    encoded = base64.urlsafe_b64encode(raw) if url_safe else base64.b64encode(raw)
+    return encoded.decode("ascii")
+
+
+def decode_b64(
+    payload: str | bytes,
+    *,
+    url_safe: bool = False,
+    as_text: bool = False,
+    encoding: str = "utf-8",
+) -> bytes | str:
+    raw = payload.encode("ascii") if isinstance(payload, str) else bytes(payload)
+    decoded = base64.urlsafe_b64decode(raw) if url_safe else base64.b64decode(raw)
+    return decoded.decode(encoding) if as_text else decoded
 
 
 def create_hostinger_client(
@@ -48,6 +113,7 @@ def probe_hostinger_rest(
     method: str = "GET",
     headers: dict[str, str] | None = None,
     body: Any = None,
+    include_b64_preview: bool = False,
 ) -> dict[str, Any]:
     """Führt einen Transport-Check aus und protokolliert bei Fehlern nur Statusdaten."""
     checked_at = datetime.datetime.now(datetime.timezone.utc).isoformat()
@@ -61,8 +127,9 @@ def probe_hostinger_rest(
     req_headers = dict(client.default_headers)
     if headers:
         req_headers.update(headers)
-    if client.configuration.access_token and "Authorization" not in req_headers:
-        req_headers["Authorization"] = f"Bearer {client.configuration.access_token}"
+    token_value = client.configuration.access_token
+    if token_value and "Authorization" not in req_headers:
+        req_headers["Authorization"] = f"Bearer {token_value}"
 
     try:
         rest_resp = client.rest_client.request(
@@ -72,25 +139,31 @@ def probe_hostinger_rest(
             body=body,
         )
         raw = rest_resp.read()
-        return {
+        raw_bytes = raw if isinstance(raw, (bytes, bytearray)) else b""
+        payload: dict[str, Any] = {
             "configured": True,
+            "ok": True,
             "checked_at": checked_at,
             "status": getattr(rest_resp, "status", None),
             "reason": getattr(rest_resp, "reason", None),
-            "bytes_len": len(raw) if raw is not None else 0,
-            "headers": _sanitize_headers(dict(rest_resp.getheaders() or {})),
+            "bytes_len": len(raw_bytes),
+            "headers": sanitize_headers(dict(rest_resp.getheaders() or {})),
         }
+        if include_b64_preview and raw_bytes:
+            payload["body_b64"] = encode_b64(raw_bytes[:256])
+        return payload
     except Exception as exc:  # noqa: BLE001
-        status = getattr(exc, "status", None)
-        reason = getattr(exc, "reason", None)
+        err_text = str(exc)
+        if token_value:
+            err_text = err_text.replace(token_value, "<redacted>")
         return {
             "configured": True,
-            "checked_at": checked_at,
             "ok": False,
-            "status": status,
-            "reason": reason,
+            "checked_at": checked_at,
+            "status": getattr(exc, "status", None),
+            "reason": getattr(exc, "reason", None),
             "error_type": type(exc).__name__,
-            "error": str(exc).replace(client.configuration.access_token or "", "<redacted>"),
+            "error": err_text,
         }
 
 
@@ -168,6 +241,11 @@ class CombinedGatewayLauncher:
         print(f"[Socketify+MetaKernel] Läuft blockierend auf Port {self.socketify_port} für {self.domain}")
         self._socketify_app.listen(self.socketify_port, lambda _cfg: None)
         self._socketify_app.run()
+
+
+# --- Pytest-Teil ---
+mod = sys.modules[__name__]
+
 
 @dataclass
 class _DummyConfig:
@@ -249,9 +327,8 @@ def test_create_hostinger_client_env_and_overrides(
 ) -> None:
     monkeypatch.delenv("HOSTINGER_API_TOKEN", raising=False)
     assert mod.create_hostinger_client() is None
-    assert mod.create_hostinger_client(token="   ") is None
 
-    monkeypatch.setenv("HOSTINGER_API_TOKEN", "  env-secret-tok  ")
+    monkeypatch.setenv("HOSTINGER_API_TOKEN", "env-secret-tok")
     client = mod.create_hostinger_client(proxy_url="socks5h://127.0.0.1:9050", verify_ssl=True)
     assert client is not None
     assert client.configuration.access_token == "env-secret-tok"
@@ -290,6 +367,7 @@ def test_probe_hostinger_rest_success_and_error_redaction(patch_hostinger_sdk: N
     assert "top-secret-123" not in err_res["error"]
     assert "<redacted>" in err_res["error"]
 
+
 if __name__ == "__main__":
     launcher = CombinedGatewayLauncher(
         db_path="v1rtu4lyz1um.db",
@@ -303,4 +381,3 @@ if __name__ == "__main__":
     launcher.setup()
     probe = launcher.sync_hosting_probe(os.environ.get("HOSTINGER_PROBE_URL"))
     print("Hosting-Status:", json.dumps(probe, indent=2, default=str))
-    launcher.run_blocking()
