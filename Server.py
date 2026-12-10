@@ -169,30 +169,6 @@ class CombinedGatewayLauncher:
         self._socketify_app.listen(self.socketify_port, lambda _cfg: None)
         self._socketify_app.run()
 
-
-if __name__ == "__main__":
-    launcher = CombinedGatewayLauncher(
-        db_path="v1rtu4lyz1um.db",
-        root_node_id="reaktor_node_1",
-        domain="v1rtu4lyz1um.com",
-        socketify_port=8080,
-        hostinger_token=os.environ.get("HOSTINGER_API_TOKEN"),
-        proxy_url=os.environ.get("HOSTINGER_PROXY_URL"),
-        verify_ssl=True,
-    )
-    launcher.setup()
-    probe = launcher.sync_hosting_probe(os.environ.get("HOSTINGER_PROBE_URL"))
-    print("Hosting-Status:", json.dumps(probe, indent=2, default=str))
-    launcher.run_blocking()
-from __future__ import annotations
-
-from dataclasses import dataclass, field
-from typing import Any
-import pytest
-
-import hostinger_tls_b64 as mod
-
-
 @dataclass
 class _DummyConfig:
     access_token: str | None = None
@@ -313,3 +289,18 @@ def test_probe_hostinger_rest_success_and_error_redaction(patch_hostinger_sdk: N
     assert err_res["ok"] is False
     assert "top-secret-123" not in err_res["error"]
     assert "<redacted>" in err_res["error"]
+
+if __name__ == "__main__":
+    launcher = CombinedGatewayLauncher(
+        db_path="v1rtu4lyz1um.db",
+        root_node_id="reaktor_node_1",
+        domain="v1rtu4lyz1um.com",
+        socketify_port=8080,
+        hostinger_token=os.environ.get("HOSTINGER_API_TOKEN"),
+        proxy_url=os.environ.get("HOSTINGER_PROXY_URL"),
+        verify_ssl=True,
+    )
+    launcher.setup()
+    probe = launcher.sync_hosting_probe(os.environ.get("HOSTINGER_PROBE_URL"))
+    print("Hosting-Status:", json.dumps(probe, indent=2, default=str))
+    launcher.run_blocking()
