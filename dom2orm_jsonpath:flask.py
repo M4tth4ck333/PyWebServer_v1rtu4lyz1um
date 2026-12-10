@@ -353,7 +353,10 @@ class JsonPathDocument(MutableMapping):
 
 class Dom2OrmMapper:
     def __init__(self, db_path: str = DB_PATH) -> None:
-        self.engine = create_engine(f"sqlite:///{db_path}")
+        self.engine = create_engine(
+            f"sqlite:///{db_path}",
+            connect_args={"check_same_thread": False},
+        )
         self.Session = sessionmaker(bind=self.engine)
         Base.metadata.create_all(self.engine)
 
@@ -542,4 +545,45 @@ def index_page():
           <ul>
             <li><a href="/files/" style="color:#bde0fe;">Dateien im selben Verzeichnis (/files/)</a></li>
             <li><a href="/api/notebooks" style="color:#ff8fab;">Registrierte NotebookDoms (/api/notebooks)</a></li>
-            <li><a href="/api/dom2orm/local_workspace" style="color:#bde
+            <li><a href="/api/dom2orm/local_workspace" style="color:#bde0fe;">DOM2ORM (/api/dom2orm/local_workspace)</a></li>
+            <li><a href="/api/jsonpath/local_workspace?path=$.nodes.*" style="color:#bde0fe;">JSONPath Query (/api/jsonpath/local_workspace?path=$.nodes.*)</a></li>
+          </ul>
+        </body>
+        </html>
+        """,
+        base_dir=str(BASE_DIR),
+    )
+
+
+def bootstrap_local_dir() -> None:
+    """Registriert lokale .ipynb-Dateien und spiegelt das Verzeichnis in DOM2ORM."""
+    children: list[dict[str, Any]] = []
+    for idx, entry in enumerate(sorted(BASE_DIR.iterdir(), key=lambda p: p.name.lower())):
+        if entry.is_file():
+            children.append(
+                {
+                    "id": f"file_{idx}",
+                    "tag": "file",
+                    "text": entry.name,
+                    "attrs": {"url": f"/files/{entry.name}"},
+                }
+            )
+            if entry.suffix == ".ipynb":
+                nb_dom = registry.register(NotebookDom(dom_id=entry.stem, nb_path=entry))
+                mapper.dom_to_orm(entry.stem, nb_dom.to_tree())
+
+    if not registry.notebooks:
+        default_dom = registry.register(NotebookDom(dom_id="local_nb"))
+        default_dom.add_markdown_cell(f"# Workspace: {BASE_DIR.name}")
+        mapper.dom_to_orm("local_nb", default_dom.to_tree())
+
+    gateway.store["$.ipynb_doms"] = registry.list_summary()
+    mapper.dom_to_orm(
+        "local_workspace",
+        {"id": "workspace_root", "tag": "dir", "text": BASE_DIR.name, "children": children},
+    )
+
+
+if __name__ == "__main__":
+    bootstrap_local_dir()
+    app.run(host="0.0.0.0", port=5000, debug=False, use_reloader=False)
