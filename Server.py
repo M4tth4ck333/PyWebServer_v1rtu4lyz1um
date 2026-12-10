@@ -184,3 +184,132 @@ if __name__ == "__main__":
     probe = launcher.sync_hosting_probe(os.environ.get("HOSTINGER_PROBE_URL"))
     print("Hosting-Status:", json.dumps(probe, indent=2, default=str))
     launcher.run_blocking()
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Any
+import pytest
+
+import hostinger_tls_b64 as mod
+
+
+@dataclass
+class _DummyConfig:
+    access_token: str | None = None
+    verify_ssl: bool = True
+    debug: bool = True
+    proxy: str | None = None
+
+
+@dataclass
+class _DummyResponse:
+    status: int
+    reason: str
+    _payload: bytes
+    _headers: dict[str, str] = field(default_factory=dict)
+
+    def read(self) -> bytes:
+        return self._payload
+
+    def getheaders(self) -> dict[str, str]:
+        return self._headers
+
+
+class _DummyRestClient:
+    def __init__(self, response: Any = None, exc: BaseException | None = None) -> None:
+        self._response = response
+        self._exc = exc
+        self.last_call: dict[str, Any] = {}
+
+    def request(self, method: str, url: str, headers: dict[str, str] | None = None, body: Any = None) -> Any:
+        self.last_call = {"method": method, "url": url, "headers": headers, "body": body}
+        if self._exc is not None:
+            raise self._exc
+        return self._response
+
+
+class _DummyApiClient:
+    def __init__(self, configuration: _DummyConfig, rest_client: Any = None) -> None:
+        self.configuration = configuration
+        self.default_headers: dict[str, str] = {}
+        self.rest_client = rest_client or _DummyRestClient()
+
+
+@pytest.fixture
+def patch_hostinger_sdk(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(mod, "Configuration", lambda access_token=None: _DummyConfig(access_token=access_token))
+    monkeypatch.setattr(mod, "ApiClient", lambda configuration: _DummyApiClient(configuration=configuration))
+
+
+def test_sanitize_headers_redacts_sensitive_keys() -> None:
+    raw = {
+        "Authorization": "Bearer secret-token",
+        "Proxy-Authorization": "Basic abc",
+        "Cookie": "sid=123",
+        "X-Request-Id": "req-42",
+    }
+    cleaned = mod.sanitize_headers(raw)
+    assert cleaned["Authorization"] == "<redacted>"
+    assert cleaned["Proxy-Authorization"] == "<redacted>"
+    assert cleaned["Cookie"] == "<redacted>"
+    assert cleaned["X-Request-Id"] == "req-42"
+    assert mod.sanitize_headers(None) == {}
+
+
+def test_b64_roundtrip_standard_and_urlsafe() -> None:
+    plain = "v1rtu4lyz1um / äöü +?="
+    enc = mod.encode_b64(plain)
+    assert mod.decode_b64(enc, as_text=True) == plain
+    assert isinstance(mod.decode_b64(enc, as_text=False), bytes)
+
+    raw_bytes = b"\x00\xff\xfb\xef"
+    enc_url = mod.encode_b64(raw_bytes, url_safe=True)
+    assert "+" not in enc_url and "/" not in enc_url
+    assert mod.decode_b64(enc_url, url_safe=True) == raw_bytes
+
+
+def test_create_hostinger_client_env_and_overrides(
+    monkeypatch: pytest.MonkeyPatch, patch_hostinger_sdk: None
+) -> None:
+    monkeypatch.delenv("HOSTINGER_API_TOKEN", raising=False)
+    assert mod.create_hostinger_client() is None
+    assert mod.create_hostinger_client(token="   ") is None
+
+    monkeypatch.setenv("HOSTINGER_API_TOKEN", "  env-secret-tok  ")
+    client = mod.create_hostinger_client(proxy_url="socks5h://127.0.0.1:9050", verify_ssl=True)
+    assert client is not None
+    assert client.configuration.access_token == "env-secret-tok"
+    assert client.configuration.proxy == "socks5h://127.0.0.1:9050"
+    assert client.configuration.verify_ssl is True
+    assert client.configuration.debug is False
+    assert client.default_headers["X-Gateway-Stack"] == "v1rtu4lyz1um-metakernel-socketify"
+
+
+def test_probe_hostinger_rest_success_and_error_redaction(patch_hostinger_sdk: None) -> None:
+    unconfigured = mod.probe_hostinger_rest(None, "https://api.hostinger.test/v1/domains")
+    assert unconfigured["configured"] is False
+
+    cfg = _DummyConfig(access_token="top-secret-123")
+    resp = _DummyResponse(
+        status=200,
+        reason="OK",
+        _payload=b"hello-gateway",
+        _headers={"Authorization": "Bearer leak", "Server": "nginx"},
+    )
+    client = _DummyApiClient(cfg, rest_client=_DummyRestClient(response=resp))
+    ok_res = mod.probe_hostinger_rest(client, "https://api.hostinger.test/v1/domains", include_b64_preview=True)
+    assert ok_res["ok"] is True
+    assert ok_res["status"] == 200
+    assert ok_res["bytes_len"] == len(b"hello-gateway")
+    assert ok_res["headers"]["Authorization"] == "<redacted>"
+    assert ok_res["headers"]["Server"] == "nginx"
+    assert ok_res["body_b64"] == mod.encode_b64(b"hello-gateway")
+
+    failing_client = _DummyApiClient(
+        cfg,
+        rest_client=_DummyRestClient(exc=RuntimeError("boom with top-secret-123 inside")),
+    )
+    err_res = mod.probe_hostinger_rest(failing_client, "https://api.hostinger.test/v1/domains")
+    assert err_res["ok"] is False
+    assert "top-secret-123" not in err_res["error"]
+    assert "<redacted>" in err_res["error"]
