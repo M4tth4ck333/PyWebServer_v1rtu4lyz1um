@@ -1,7 +1,9 @@
 import datetime
 import json
+import os
 import threading
 from collections.abc import MutableMapping
+from pathlib import Path
 from typing import Any
 
 from cheroot import wsgi
@@ -9,6 +11,12 @@ from flask import Flask, jsonify, render_template
 from socketify import App
 from sqlalchemy import Column, DateTime, Integer, String, Text, create_engine
 from sqlalchemy.orm import declarative_base, sessionmaker
+
+BASE_DIR = Path(__file__).resolve().parent
+DB_PATH = os.environ.get("V1RTU4LYZ1UM_DB_PATH", str(BASE_DIR / "v1rtu4lyz1um.db"))
+FLASK_PORT = int(os.environ.get("FLASK_PORT", "5000"))
+SOCKETIFY_PORT = int(os.environ.get("SOCKETIFY_PORT", "8080"))
+CHEROOT_PORT = int(os.environ.get("CHEROOT_PORT", "8081"))
 
 # --- 1. Dunder-Overlay & JSONPath NodeGraph ---
 Base = declarative_base()
@@ -101,8 +109,11 @@ class SystemNodeRecord(Base):
 
 
 class DBManager:
-    def __init__(self, db_path: str = "v1rtu4lyz1um.db") -> None:
-        self.engine = create_engine(f"sqlite:///{db_path}")
+    def __init__(self, db_path: str = DB_PATH) -> None:
+        self.engine = create_engine(
+            f"sqlite:///{db_path}",
+            connect_args={"check_same_thread": False},
+        )
         self.Session = sessionmaker(bind=self.engine)
         Base.metadata.create_all(self.engine)
 
@@ -138,7 +149,7 @@ class DBManager:
 
 db = DBManager()
 
-# --- 3. Flask App (Port 5000) ---
+# --- 3. Flask App ---
 flask_app = Flask(__name__)
 
 
@@ -158,11 +169,11 @@ def flask_status():
 
 
 def run_flask_server() -> None:
-    print("[Flask] App aktiv auf http://localhost:5000")
-    flask_app.run(host="0.0.0.0", port=5000, debug=False, use_reloader=False)
+    print(f"[Flask] App aktiv auf http://localhost:{FLASK_PORT}")
+    flask_app.run(host="0.0.0.0", port=FLASK_PORT, debug=False, use_reloader=False)
 
 
-# --- 4. Socketify App (High-Performance Core, Port 8080) ---
+# --- 4. Socketify App (High-Performance Core) ---
 def run_socketify_server() -> None:
     app = App()
 
@@ -184,12 +195,12 @@ def run_socketify_server() -> None:
         res.end(json.dumps(node.data))
 
     app.get("/api/node", get_node_handler)
-    print("[Socketify] High-Performance Gateway aktiv auf http://localhost:8080")
-    app.listen(8080, lambda _config: None)
+    print(f"[Socketify] High-Performance Gateway aktiv auf http://localhost:{SOCKETIFY_PORT}")
+    app.listen(SOCKETIFY_PORT, lambda _config: None)
     app.run()
 
 
-# --- 5. Cheroot WSGI App (Port 8081) ---
+# --- 5. Cheroot WSGI App ---
 def cheroot_wsgi_app(environ, start_response):
     path = environ.get("PATH_INFO", "")
     if path == "/api/health":
@@ -204,13 +215,14 @@ def cheroot_wsgi_app(environ, start_response):
             [("Content-Type", "application/json"), ("Access-Control-Allow-Origin", "*")],
         )
         return [body]
-    start_response("404 Not Found", [("Content-Type", "text/plain")])
-    return [b"Not Found"]
+    body = json.dumps({"error": "Not Found", "path": path}).encode("utf-8")
+    start_response("404 Not Found", [("Content-Type", "application/json")])
+    return [body]
 
 
 def run_cheroot_server() -> None:
-    server = wsgi.Server(("127.0.0.1", 8081), cheroot_wsgi_app)
-    print("[Cheroot] WSGI Server aktiv auf http://127.0.0.1:8081")
+    server = wsgi.Server(("127.0.0.1", CHEROOT_PORT), cheroot_wsgi_app)
+    print(f"[Cheroot] WSGI Server aktiv auf http://127.0.0.1:{CHEROOT_PORT}")
     try:
         server.start()
     except KeyboardInterrupt:
