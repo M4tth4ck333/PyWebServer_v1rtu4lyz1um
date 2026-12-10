@@ -1,0 +1,248 @@
+<!DOCTYPE html>
+<html lang="de">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>v1rtu4lyz1um.com · HTML5 Subdirectory Page</title>
+    <style>
+      * {
+        box-sizing: border-box;
+      }
+
+      body {
+        margin: 0;
+        min-height: 100vh;
+        font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+        background: radial-gradient(circle at top, #2a1f3d 0%, #181322 72%);
+        color: #fff0f5;
+        padding: 24px;
+      }
+
+      .shell {
+        max-width: 820px;
+        margin: 0 auto;
+        background: #221a30;
+        border: 2px solid #ff8fab;
+        border-radius: 18px;
+        padding: 20px;
+        display: grid;
+        gap: 14px;
+      }
+
+      .row {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 10px;
+        align-items: center;
+      }
+
+      h1 {
+        margin: 0;
+        font-size: 20px;
+        color: #ff8fab;
+      }
+
+      .badge {
+        font-size: 12px;
+        color: #bde0fe;
+      }
+
+      button {
+        border: 1px solid #bde0fe;
+        background: #161020;
+        color: #fff0f5;
+        padding: 8px 14px;
+        border-radius: 10px;
+        font-family: inherit;
+        cursor: pointer;
+        transition: transform 0.08s ease, background-color 0.15s ease;
+      }
+
+      button:active {
+        transform: translateY(1px);
+      }
+
+      button.primary {
+        background: #ff8fab;
+        color: #181322;
+        border-color: #ff8fab;
+        font-weight: bold;
+      }
+
+      canvas {
+        width: 100%;
+        max-height: 140px;
+        border-radius: 12px;
+        border: 1px solid #3c2d54;
+        background: #130e1c;
+        display: block;
+      }
+
+      .status {
+        font-size: 13px;
+        color: #fff0f5;
+      }
+
+      pre {
+        margin: 0;
+        background: #130e1c;
+        border: 1px solid #332648;
+        border-radius: 12px;
+        padding: 12px;
+        color: #bde0fe;
+        font-size: 12px;
+        overflow-x: auto;
+        white-space: pre-wrap;
+        word-break: break-word;
+      }
+
+      .endpoint-input {
+        flex: 1 1 260px;
+        border: 1px solid #3c2d54;
+        background: #130e1c;
+        color: #fff0f5;
+        padding: 8px 12px;
+        border-radius: 10px;
+        font-family: inherit;
+        font-size: 12px;
+      }
+    </style>
+  </head>
+  <body>
+    <main class="shell" aria-label="v1rtu4lyz1um.com HTML5 Interface">
+      <div class="row">
+        <h1>v1rtu4lyz1um.com</h1>
+        <span class="badge">subdir · v1rtu4lyz1um.com_Webserver</span>
+      </div>
+
+      <div class="row">
+        <button id="tab-dom2orm" class="primary" type="button">DOM2ORM + JSONPath</button>
+        <button id="tab-files" type="button">Local File Server</button>
+        <button id="tab-notebooks" type="button">NotebookDom</button>
+        <button id="toggle-path" type="button">Pfad: $.nodes.*</button>
+        <button id="run-probe" type="button">JS Probe (0)</button>
+      </div>
+
+      <div class="row">
+        <label class="badge" for="backend-base">Backend-Basis:</label>
+        <input
+          id="backend-base"
+          class="endpoint-input"
+          type="url"
+          value="https://v1rtu4lyz1um.com"
+          placeholder="https://v1rtu4lyz1um.com oder http://127.0.0.1:8000"
+        />
+      </div>
+
+      <canvas id="v1rtu4lyz1um-canvas" width="640" height="130"></canvas>
+
+      <div id="status-line" class="status">
+        Aktiver Modus: dom2orm · JSONPath-Ausdruck: $.nodes.*
+      </div>
+
+      <pre id="js-bridge-output">Warte auf JS-Probe (/api/jsonpath/local_workspace) oder Klick...</pre>
+
+      <section id="reactpy-remote-mount" aria-label="ReactPy Mount"></section>
+    </main>
+
+    <script>
+      (() => {
+        const canvas = document.getElementById("v1rtu4lyz1um-canvas");
+        const out = document.getElementById("js-bridge-output");
+        const statusLine = document.getElementById("status-line");
+        const baseInput = document.getElementById("backend-base");
+        const probeBtn = document.getElementById("run-probe");
+        const togglePathBtn = document.getElementById("toggle-path");
+
+        const tabs = {
+          dom2orm: document.getElementById("tab-dom2orm"),
+          files: document.getElementById("tab-files"),
+          notebooks: document.getElementById("tab-notebooks"),
+        };
+
+        let activeTab = "dom2orm";
+        let jsonpathExpr = "$.nodes.*";
+        let probeNonce = 0;
+
+        const syncUi = () => {
+          Object.entries(tabs).forEach(([key, btn]) => {
+            btn.classList.toggle("primary", key === activeTab);
+          });
+          togglePathBtn.textContent = `Pfad: ${jsonpathExpr}`;
+          probeBtn.textContent = `JS Probe (${probeNonce})`;
+          statusLine.textContent = `Aktiver Modus: ${activeTab} · JSONPath-Ausdruck: ${jsonpathExpr}`;
+        };
+
+        const resolveEndpoint = (tab, pathExpr) => {
+          const base = (baseInput.value || "").trim().replace(/\/+$/, "");
+          let path = `/api/jsonpath/local_workspace?path=${encodeURIComponent(pathExpr)}`;
+          if (tab === "files") {
+            path = "/files/";
+          } else if (tab === "notebooks") {
+            path = "/api/notebooks";
+          }
+          return base ? `${base}${path}` : path;
+        };
+
+        window.v1rtu4lyz1umProbe = async function (tab = activeTab, pathExpr = jsonpathExpr) {
+          probeNonce += 1;
+          syncUi();
+          const url = resolveEndpoint(tab, pathExpr);
+          try {
+            const res = await fetch(url);
+            const contentType = res.headers.get("content-type") || "";
+            if (contentType.includes("application/json")) {
+              const data = await res.json();
+              out.textContent = JSON.stringify(data, null, 2);
+            } else {
+              const text = await res.text();
+              out.textContent = text.slice(0, 2000);
+            }
+          } catch (err) {
+            out.textContent = `Probe (${url}) nicht erreichbar: ${err.message}`;
+          }
+        };
+
+        Object.entries(tabs).forEach(([key, btn]) => {
+          btn.addEventListener("click", () => {
+            activeTab = key;
+            window.v1rtu4lyz1umProbe(activeTab, jsonpathExpr);
+          });
+        });
+
+        togglePathBtn.addEventListener("click", () => {
+          jsonpathExpr = jsonpathExpr === "$.nodes.*" ? "$" : "$.nodes.*";
+          window.v1rtu4lyz1umProbe(activeTab, jsonpathExpr);
+        });
+
+        probeBtn.addEventListener("click", () => {
+          window.v1rtu4lyz1umProbe(activeTab, jsonpathExpr);
+        });
+
+        if (canvas && canvas.getContext) {
+          const ctx = canvas.getContext("2d");
+          let tick = 0;
+          const renderPulse = () => {
+            tick += 1;
+            ctx.clearRect(0, 0, canvas.width, canvas.height);
+            ctx.fillStyle = "#130e1c";
+            ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+            const x = 36 + ((tick * 12) % Math.max(40, canvas.width - 140));
+            const y = 64 + Math.sin(tick * 0.25) * 24;
+            ctx.strokeStyle = "#ff8fab";
+            ctx.lineWidth = 2;
+            ctx.strokeRect(x - 10, y - 22, 110, 34);
+            ctx.fillStyle = "#bde0fe";
+            ctx.font = "14px monospace";
+            ctx.fillText(`v1rtu4lyz1um #${tick}`, x, y);
+          };
+          setInterval(renderPulse, 180);
+          renderPulse();
+        }
+
+        syncUi();
+      })();
+    </script>
+  </body>
+</html>
