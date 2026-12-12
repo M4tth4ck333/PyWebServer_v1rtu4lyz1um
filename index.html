@@ -2307,3 +2307,189 @@
   </script>
 </body>
 </html>
+<!-- ===================================================================
+     Kleine Shell / Konsole für index.html
+     =================================================================== -->
+<section
+  id="studio-shell-panel"
+  aria-label="Studio Shell"
+  class="marine-glow-border rounded-2xl border bg-[#221a30]/95 p-3.5 sm:p-4 shadow-xl"
+>
+  <div class="mb-2 flex items-center justify-between gap-2">
+    <div class="flex items-center gap-2">
+      <span class="text-xs font-bold text-[#67e8f9]">$_ Studio Shell</span>
+      <span class="text-[11px] text-[#9ec5e5]">
+        Befehle: <code class="text-[#67e8f9]">help</code> · <code class="text-[#67e8f9]">cells</code> · <code class="text-[#67e8f9]">dom2cmake</code> · <code class="text-[#67e8f9]">clear</code>
+      </span>
+    </div>
+    <button
+      id="shell-clear-btn"
+      type="button"
+      class="rounded-lg border border-[#3c2d54] bg-[#130e1c] px-2.5 py-1 text-[11px] text-[#7dd3fc] transition hover:border-[#67e8f9]"
+    >
+      Clear
+    </button>
+  </div>
+
+  <div
+    id="shell-output"
+    class="h-44 overflow-y-auto rounded-xl border border-[#3c2d54] bg-[#130e1c] p-3 text-xs leading-relaxed text-[#e0f2fe]"
+  >
+    <div class="text-[#9ec5e5]">[shell] Bereit. Tippe "help" für Befehle.</div>
+  </div>
+
+  <form id="shell-form" class="mt-2.5 flex items-center gap-2 rounded-xl border border-[#3c2d54] bg-[#130e1c] px-3 py-1.5 focus-within:border-[#67e8f9]">
+    <span class="shrink-0 text-xs font-bold text-[#38bdf8]">v1rtu4lyz1um:~$</span>
+    <input
+      id="shell-input"
+      type="text"
+      autocomplete="off"
+      spellcheck="false"
+      placeholder="Befehl eingeben (z. B. help, cells, dom2cmake)..."
+      class="w-full bg-transparent text-xs text-[#e0f2fe] placeholder-[#6b86a3] focus:outline-none"
+    />
+  </form>
+</section>
+
+<script>
+(() => {
+  const outputEl = document.getElementById("shell-output");
+  const formEl = document.getElementById("shell-form");
+  const inputEl = document.getElementById("shell-input");
+  const clearBtn = document.getElementById("shell-clear-btn");
+
+  if (!outputEl || !formEl || !inputEl) return;
+
+  const history = [];
+  let histIdx = -1;
+
+  function appendLine(text, color = "#e0f2fe") {
+    const line = document.createElement("div");
+    line.style.color = color;
+    line.style.whiteSpace = "pre-wrap";
+    line.textContent = text;
+    outputEl.appendChild(line);
+    outputEl.scrollTop = outputEl.scrollHeight;
+  }
+
+  function buildCmakePreview() {
+    const textareas = Array.from(document.querySelectorAll("textarea.code-editor"));
+    if (!textareas.length) {
+      return "# Keine Code-Zellen gefunden\ncmake_minimum_required(VERSION 3.20)\nproject(v1rtu4lyz1um_wasm C)\n";
+    }
+    const targets = textareas.map((ta, idx) => {
+      const name = `cell_${idx + 1}`;
+      return [
+        `# Quelle aus Zelle ${idx + 1} (${ta.value.trim().split("\\n").length} Zeilen)`,
+        `add_executable(${name} ${name}.c)`,
+        `set_target_properties(${name} PROPERTIES SUFFIX ".wasm")`
+      ].join("\n");
+    });
+    return [
+      "cmake_minimum_required(VERSION 3.20)",
+      "project(v1rtu4lyz1um_wasm C)",
+      "",
+      ...targets
+    ].join("\n\n");
+  }
+
+  async function runCommand(rawCmd) {
+    const cmd = rawCmd.trim();
+    if (!cmd) return;
+
+    history.push(cmd);
+    histIdx = history.length;
+    appendLine(`v1rtu4lyz1um:~$ ${cmd}`, "#67e8f9");
+
+    const [head, ...rest] = cmd.split(/\s+/);
+    const argStr = rest.join(" ");
+
+    switch (head.toLowerCase()) {
+      case "help":
+        appendLine([
+          "Verfügbare Kommandos:",
+          "  help          - Diese Hilfe anzeigen",
+          "  clear         - Shell-Ausgabe leeren",
+          "  cells         - Aktive Code-Zellen im DOM auflisten",
+          "  dom2cmake     - CMakeLists.txt-Vorschau aus Zellen generieren",
+          "  echo <text>   - Text ausgeben",
+          "  remote <cmd>  - Kommando an /api/metakernel/execute senden"
+        ].join("\n"), "#9ec5e5");
+        break;
+
+      case "clear":
+        outputEl.innerHTML = "";
+        break;
+
+      case "cells": {
+        const areas = Array.from(document.querySelectorAll("textarea.code-editor"));
+        appendLine(`Gefundene Code-Zellen: ${areas.length}`, "#7dd3fc");
+        areas.forEach((ta, i) => {
+          const firstLine = (ta.value.split("\n")[0] || "").slice(0, 60);
+          appendLine(`  [${i + 1}] ${firstLine || "(leer)"}`, "#e0f2fe");
+        });
+        break;
+      }
+
+      case "dom2cmake":
+        appendLine(buildCmakePreview(), "#7dd3fc");
+        break;
+
+      case "echo":
+        appendLine(argStr, "#e0f2fe");
+        break;
+
+      case "remote": {
+        const baseUrl = (document.getElementById("backend-base-url")?.value || "").replace(/\/+$/, "");
+        const fallbackOnly = Boolean(document.getElementById("force-local-fallback")?.checked);
+        if (!argStr) {
+          appendLine("Fehler: Bitte Befehl angeben, z. B. 'remote 2 + 2'.", "#fb7185");
+          break;
+        }
+        if (fallbackOnly || !baseUrl) {
+          appendLine(`[sim-fallback] Lokaler Simulator: '${argStr}' ausgeführt.`, "#ffd166");
+          break;
+        }
+        try {
+          const res = await fetch(`${baseUrl}/api/metakernel/execute`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ code: argStr, kernel: "shell" })
+          });
+          const data = await res.text();
+          appendLine(data, "#e0f2fe");
+        } catch (err) {
+          appendLine(`[fallback] Server nicht erreichbar (${err.message}). Simuliert: ${argStr}`, "#ffd166");
+        }
+        break;
+      }
+
+      default:
+        appendLine(`Unbekanntes Kommando '${head}'. Tippe 'help' für eine Übersicht.`, "#fb7185");
+    }
+  }
+
+  formEl.addEventListener("submit", (e) => {
+    e.preventDefault();
+    const val = inputEl.value;
+    inputEl.value = "";
+    runCommand(val);
+  });
+
+  inputEl.addEventListener("keydown", (e) => {
+    if (e.key === "ArrowUp" && history.length > 0) {
+      e.preventDefault();
+      histIdx = Math.max(0, histIdx - 1);
+      inputEl.value = history[histIdx] || "";
+    } else if (e.key === "ArrowDown" && history.length > 0) {
+      e.preventDefault();
+      histIdx = Math.min(history.length, histIdx + 1);
+      inputEl.value = history[histIdx] || "";
+    }
+  });
+
+  clearBtn?.addEventListener("click", () => {
+    outputEl.innerHTML = "";
+  });
+})();
+</script>
